@@ -3,6 +3,7 @@
 
 use std::any::TypeId;
 use std::mem::Discriminant;
+use std::ops::Range;
 
 use accesskit::{Node, Role};
 use tracing::{Span, trace_span};
@@ -244,6 +245,24 @@ impl<const EDITABLE: bool> TextArea<EDITABLE> {
         self.editor.text()
     }
 
+    /// Reports the current selection to the owning view as [`TextAction::SelectionChanged`].
+    ///
+    /// Only editable areas emit actions, matching the other [`TextAction`] variants.
+    fn submit_selection(&self, ctx: &mut EventCtx<'_>) {
+        if EDITABLE {
+            ctx.submit_action::<<Self as Widget>::Action>(TextAction::SelectionChanged(
+                self.selection_range(),
+            ));
+        }
+    }
+
+    /// Returns the selected byte range of the text, in ascending order.
+    ///
+    /// A collapsed range (`start == end`) is a bare caret at that byte offset.
+    pub fn selection_range(&self) -> Range<usize> {
+        self.editor.raw_selection().text_range()
+    }
+
     /// Check if this text area holds nothing, including IME preedit content.
     pub fn is_empty(&self) -> bool {
         self.editor.raw_text().is_empty()
@@ -427,7 +446,13 @@ pub enum TextAction {
     Entered(String),
     /// The Escape key was pressed, signalling a cancel action.
     Cancelled,
-    // TODO: TextCursor changed, ImeChanged
+    /// The caret or selection moved, or the text changed around it.
+    ///
+    /// The payload is the selected byte range of the text, in ascending order.
+    /// A collapsed range (`start == end`) is a bare caret at that byte offset.
+    /// When an edit also happens, this is emitted right after [`TextAction::Changed`].
+    SelectionChanged(Range<usize>),
+    // TODO: ImeChanged
 }
 
 // --- MARK: IMPL WIDGET
@@ -520,6 +545,7 @@ impl<const EDITABLE: bool> Widget for TextArea<EDITABLE> {
                     ctx.request_render();
                     ctx.set_ime_area(self.ime_area());
                     self.rendered_generation = new_generation;
+                    self.submit_selection(ctx);
                 }
                 ctx.request_focus();
                 ctx.capture_pointer();
@@ -535,6 +561,7 @@ impl<const EDITABLE: bool> Widget for TextArea<EDITABLE> {
                     ctx.request_render();
                     ctx.set_ime_area(self.ime_area());
                     self.rendered_generation = new_generation;
+                    self.submit_selection(ctx);
                 }
             }
             _ => {}
@@ -750,6 +777,7 @@ impl<const EDITABLE: bool> Widget for TextArea<EDITABLE> {
                         ctx.set_ime_area(self.ime_area());
                     }
                     self.rendered_generation = new_generation;
+                    self.submit_selection(ctx);
                 }
             }
 
@@ -796,6 +824,7 @@ impl<const EDITABLE: bool> Widget for TextArea<EDITABLE> {
                 if new_generation != self.rendered_generation {
                     ctx.request_layout();
                     self.rendered_generation = new_generation;
+                    self.submit_selection(ctx);
                 }
             }
 
@@ -814,6 +843,7 @@ impl<const EDITABLE: bool> Widget for TextArea<EDITABLE> {
                         ));
                         ctx.request_layout();
                         self.rendered_generation = new_generation;
+                        self.submit_selection(ctx);
                     }
                 }
             }
@@ -1293,18 +1323,41 @@ mod tests {
             let (action, widget_id) = harness.pop_action::<TextAction>().unwrap();
             assert_eq!(widget_id, text_id);
 
-            // Check that only the one action was emitted so we don't miss an error case
-            // where Entered _and_ Changed actions are emitted
-            assert!(harness.pop_action_erased().is_none());
-
             if scenario.expect_text_entered_event {
                 assert_eq!(action, TextAction::Entered("hello world".to_string()));
                 assert_eq!(text, "hello world");
             } else {
                 assert_eq!(action, TextAction::Changed("\nhello world".to_string()));
                 assert_eq!(text, "\nhello world");
+                // An edit is followed by the caret position (just after the newline).
+                let (selection, _) = harness.pop_action::<TextAction>().unwrap();
+                assert_eq!(selection, TextAction::SelectionChanged(1..1));
             }
+
+            // Check that nothing else was emitted so we don't miss an error case
+            // where Entered _and_ Changed actions are emitted
+            assert!(harness.pop_action_erased().is_none());
         }
+    }
+
+    #[test]
+    fn select_all_emits_selection_changed() {
+        let area = NewWidget::new(TextArea::new_editable("hello world"));
+
+        let mut harness = TestHarness::create(test_property_set(), area);
+        let text_id = harness.root_id();
+
+        harness.focus_on(Some(text_id));
+        harness.process_text_event(TextEvent::Keyboard(KeyboardEvent {
+            key: Key::Character("a".into()),
+            modifiers: Modifiers::CONTROL,
+            ..Default::default()
+        }));
+
+        let (action, widget_id) = harness.pop_action::<TextAction>().unwrap();
+        assert_eq!(widget_id, text_id);
+        assert_eq!(action, TextAction::SelectionChanged(0..11));
+        assert!(harness.pop_action_erased().is_none());
     }
 
     #[test]

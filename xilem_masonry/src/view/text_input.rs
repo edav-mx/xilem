@@ -1,6 +1,8 @@
 // Copyright 2024 the Xilem Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::Range;
+
 use masonry::core::{ArcStr, NewWidget, PropertySet};
 use masonry::parley::style::FontWeight;
 use masonry::parley::{FontFamily, FontFamilyName, GenericFamily, StyleProperty};
@@ -17,6 +19,9 @@ use crate::{InsertNewline, Pod, TextAlign, ViewCtx, WidgetView as _};
 // the text_input will always be reset to the initial state. This will be very annoying for the user.
 
 type Callback<State, Action> = Box<dyn Fn(&mut State, String) -> Action + Send + Sync + 'static>;
+
+type SelectionCallback<State, Action> =
+    Box<dyn Fn(&mut State, Range<usize>) -> Action + Send + Sync + 'static>;
 
 /// A view which displays editable text.
 ///
@@ -84,6 +89,8 @@ where
         on_changed: Box::new(on_changed),
         on_enter: None,
         on_cancel: None,
+        on_selection: None,
+        selection: None,
         text_color: None,
         placeholder: ArcStr::default(),
         text_alignment: TextAlign::default(),
@@ -105,6 +112,8 @@ pub struct TextInput<State: 'static, Action> {
     on_changed: Callback<State, Action>,
     on_enter: Option<Callback<State, Action>>,
     on_cancel: Option<Callback<State, Action>>,
+    on_selection: Option<SelectionCallback<State, Action>>,
+    selection: Option<Range<usize>>,
     text_color: Option<Color>,
     placeholder: ArcStr,
     text_alignment: TextAlign,
@@ -209,6 +218,29 @@ impl<State: 'static, Action: 'static> TextInput<State, Action> {
         self
     }
 
+    /// Set a callback that will be run whenever the caret or selection changes.
+    ///
+    /// The range is in bytes of the text, in ascending order; a collapsed range
+    /// (`start == end`) is a bare caret. It is also reported after edits, so the stored
+    /// value follows the caret while the user types.
+    pub fn on_selection<F>(mut self, on_selection: F) -> Self
+    where
+        F: Fn(&mut State, Range<usize>) -> Action + Send + Sync + 'static,
+    {
+        self.on_selection = Some(Box::new(on_selection));
+        self
+    }
+
+    /// Request a caret position or selection (a byte range), e.g. one kept in app state.
+    ///
+    /// It is applied when it differs from the previous frame's request, or when the text
+    /// is replaced from outside (which would otherwise move the caret to the end). Pair
+    /// it with [`on_selection`](Self::on_selection) so the stored value follows the user.
+    pub fn selection(mut self, selection: Option<Range<usize>>) -> Self {
+        self.selection = selection;
+        self
+    }
+
     /// Set the disabled state of the widget.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -309,8 +341,21 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
         // without calling `set_text`.
 
         // This is probably not the right behaviour, but determining what is the right behaviour is hard
-        if text_area.widget.text() != &self.contents {
+        let text_replaced = text_area.widget.text() != &self.contents;
+        if text_replaced {
             widgets::TextArea::reset_text(&mut text_area, &self.contents);
+        }
+        if let Some(selection) = &self.selection
+            && (text_replaced || self.selection != prev.selection)
+            && *selection != text_area.widget.selection_range()
+        {
+            // Clamp to the text length; an end that is not a char boundary is ignored by Masonry.
+            let end = self.contents.len();
+            widgets::TextArea::select_byte_range(
+                &mut text_area,
+                selection.start.min(end),
+                selection.end.min(end),
+            );
         }
 
         if prev.text_size != self.text_size {
@@ -372,6 +417,10 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
                 }
 
                 TextAction::Cancelled => MessageResult::Stale,
+                TextAction::SelectionChanged(range) => match &self.on_selection {
+                    Some(on_selection) => MessageResult::Action(on_selection(app_state, range)),
+                    None => MessageResult::Stale,
+                },
             },
             None => {
                 tracing::error!(?message, "Wrong message type in TextInput::message");
