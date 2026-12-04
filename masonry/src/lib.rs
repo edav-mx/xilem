@@ -88,6 +88,7 @@
 //!                 }
 //!                 TextAction::Entered(_) => {}
 //!                 TextAction::Cancelled => {}
+//!                 TextAction::SelectionChanged(_) => {}
 //!             }
 //!         }
 //!     }
