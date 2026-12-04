@@ -64,6 +64,10 @@ pub struct TextArea<const USER_EDITABLE: bool> {
     ///
     /// TODO: Split into rendered and layout generation. This will make the `edited` mechanism in [`on_text_event`](Widget::on_text_event).
     rendered_generation: Generation,
+    /// The selection range most recently reported via [`TextAction::SelectionChanged`].
+    ///
+    /// Used to avoid emitting the action when the selection did not actually change.
+    reported_selection: Range<usize>,
 
     /// Whether to wrap words in this area.
     ///
@@ -130,6 +134,7 @@ impl<const EDITABLE: bool> TextArea<EDITABLE> {
             accessibility: PlainEditorAccessibility::default(),
             placeholder: "".into(),
             rendered_generation: Generation::default(),
+            reported_selection: 0..0,
             word_wrap: true,
             last_max_advance: None,
             hint: true,
@@ -255,11 +260,16 @@ impl<const EDITABLE: bool> TextArea<EDITABLE> {
     /// Reports the current selection to the owning view as [`TextAction::SelectionChanged`].
     ///
     /// Only editable areas emit actions, matching the other [`TextAction`] variants.
-    fn submit_selection(&self, ctx: &mut EventCtx<'_>) {
+    /// Nothing is emitted if the selection is the same as the last one reported.
+    fn submit_selection(&mut self, ctx: &mut EventCtx<'_>) {
         if EDITABLE {
-            ctx.submit_action::<<Self as Widget>::Action>(TextAction::SelectionChanged(
-                self.selection_range(),
-            ));
+            let selection = self.selection_range();
+            if selection != self.reported_selection {
+                self.reported_selection = selection.clone();
+                ctx.submit_action::<<Self as Widget>::Action>(TextAction::SelectionChanged(
+                    selection,
+                ));
+            }
         }
     }
 
@@ -453,7 +463,9 @@ pub enum TextAction {
     Entered(String),
     /// The Escape key was pressed, signalling a cancel action.
     Cancelled,
-    /// The caret or selection moved, or the text changed around it.
+    /// The caret or selection changed, including as a result of an edit.
+    ///
+    /// Not emitted when the selection range is unchanged.
     ///
     /// The payload is the selected byte range of the text, in ascending order.
     /// A collapsed range (`start == end`) is a bare caret at that byte offset.
@@ -1455,6 +1467,11 @@ mod tests {
         }));
         assert_eq!(harness.clipboard_contents(), "Initial");
         assert_eq!(harness.root_widget().text().to_string(), "[Initial]");
+        // The programmatic selection is first reported on the next event.
+        assert_eq!(
+            harness.pop_action::<TextAction>(),
+            Some((TextAction::SelectionChanged(1..8), area_id)),
+        );
         assert!(harness.pop_action_erased().is_none());
 
         harness.process_text_event(TextEvent::ClipboardPaste("<PASTED>".into()));
@@ -1465,5 +1482,11 @@ mod tests {
             harness.pop_action::<TextAction>(),
             Some((TextAction::Changed("[<PASTED>]".into()), area_id)),
         );
+        // The caret ends up just after the pasted text.
+        assert_eq!(
+            harness.pop_action::<TextAction>(),
+            Some((TextAction::SelectionChanged(9..9), area_id)),
+        );
+        assert!(harness.pop_action_erased().is_none());
     }
 }
