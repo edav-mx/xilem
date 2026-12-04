@@ -1357,7 +1357,7 @@ mod tests {
         let mut harness = TestHarness::create(test_property_set(), area);
         let text_id = harness.root_id();
 
-        harness.focus_on(Some(text_id));
+        harness.focus_on(harness.root_tag());
         harness.process_text_event(TextEvent::Keyboard(KeyboardEvent {
             key: Key::Character("a".into()),
             modifiers: Modifiers::CONTROL,
