@@ -528,6 +528,7 @@ impl<W: Widget> TestHarness<W> {
                 RenderRootSignal::ToggleMaximized => (),
                 RenderRootSignal::Minimize => (),
                 RenderRootSignal::Unminimize => (),
+                RenderRootSignal::SetVisible(_) => (),
                 RenderRootSignal::Exit => (),
                 RenderRootSignal::ShowWindowMenu(_) => (),
                 RenderRootSignal::WidgetSelectedInInspector(_) => (),
