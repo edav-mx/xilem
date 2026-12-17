@@ -271,7 +271,8 @@ impl<State: 'static, Action: 'static> TextInput<State, Action> {
 impl<State: 'static, Action> ViewMarker for TextInput<State, Action> {}
 impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput<State, Action> {
     type Element = Pod<widgets::TextInput>;
-    type ViewState = ();
+    /// The last selection reported to `on_selection`, used to drop duplicate reports.
+    type ViewState = Option<Range<usize>>;
 
     fn build(&self, ctx: &mut ViewCtx, _: &mut State) -> (Self::Element, Self::ViewState) {
         // TODO: Maybe we want a shared TextArea View?
@@ -301,7 +302,7 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
 
         let mut pod = ctx.create_pod(text_input);
         pod.new_widget.options.disabled = self.disabled;
-        (pod, ())
+        (pod, None)
     }
 
     fn rebuild(
@@ -393,9 +394,9 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
 
     fn message(
         &self,
-        _: &mut Self::ViewState,
+        last_reported: &mut Self::ViewState,
         message: &mut MessageCtx,
-        _: Mut<'_, Self::Element>,
+        mut element: Mut<'_, Self::Element>,
         app_state: &mut State,
     ) -> MessageResult<Action> {
         debug_assert!(
@@ -405,7 +406,19 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
         match message.take_message::<TextAction>() {
             Some(action) => match *action {
                 TextAction::Changed(text) => {
-                    MessageResult::Action((self.on_changed)(app_state, text))
+                    let action = (self.on_changed)(app_state, text);
+                    if let Some(on_selection) = &self.on_selection {
+                        // An edit moves the caret too. Report it now, together with the text,
+                        // so the app logic reruns once per edit; Masonry's `SelectionChanged`
+                        // that follows is then a duplicate and gets dropped below.
+                        let selection = widgets::TextInput::text_mut(&mut element)
+                            .widget
+                            .selection_range();
+                        *last_reported = Some(selection.clone());
+                        // Both callbacks have mutated the app state; the last action wins.
+                        return MessageResult::Action(on_selection(app_state, selection));
+                    }
+                    MessageResult::Action(action)
                 }
                 TextAction::Entered(text) if self.on_enter.is_some() => {
                     MessageResult::Action((self.on_enter.as_ref().unwrap())(app_state, text))
@@ -422,7 +435,11 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
 
                 TextAction::Cancelled => MessageResult::Stale,
                 TextAction::SelectionChanged(range) => match &self.on_selection {
-                    Some(on_selection) => MessageResult::Action(on_selection(app_state, range)),
+                    Some(_) if last_reported.as_ref() == Some(&range) => MessageResult::Stale,
+                    Some(on_selection) => {
+                        *last_reported = Some(range.clone());
+                        MessageResult::Action(on_selection(app_state, range))
+                    }
                     None => MessageResult::Stale,
                 },
             },
@@ -431,5 +448,74 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
                 MessageResult::Stale
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use masonry::core::{NewWidget, WidgetMut};
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{TextAction, TextInput as TextInputWidget};
+    use masonry_testing::TestHarness;
+    use xilem_core::{DynMessage, Environment, MessageCtx, MessageResult, View};
+
+    use super::*;
+
+    fn dispatch(
+        view: &TextInput<(), ()>,
+        view_state: &mut Option<Range<usize>>,
+        element: WidgetMut<'_, TextInputWidget>,
+        action: TextAction,
+    ) -> MessageResult<()> {
+        let mut ctx = MessageCtx::new(Environment::new(), Vec::new(), DynMessage::new(action));
+        view.message(view_state, &mut ctx, element, &mut ())
+    }
+
+    /// An edit must report the text and the caret in a single `Action`, so the app logic
+    /// reruns once per keystroke; the `SelectionChanged` that follows is then a duplicate.
+    #[test]
+    fn edit_reports_selection_once() {
+        let selections = Arc::new(AtomicUsize::new(0));
+        let counter = selections.clone();
+        let view: TextInput<(), ()> =
+            text_input("hello".to_string(), |(), _| ()).on_selection(move |(), _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let root = NewWidget::new(TextInputWidget::new("hello"));
+        let mut harness = TestHarness::create(default_property_set(), root);
+        let mut state = None;
+
+        // Edit: one `Action` carrying both the text and the selection.
+        let result = harness.edit_root_widget(|el| {
+            dispatch(&view, &mut state, el, TextAction::Changed("hello".into()))
+        });
+        assert!(matches!(result, MessageResult::Action(())));
+        assert_eq!(selections.load(Ordering::SeqCst), 1);
+        assert!(state.is_some());
+
+        // The duplicate `SelectionChanged` from the same edit is dropped.
+        let reported = state.clone().unwrap();
+        let result = harness.edit_root_widget(|el| {
+            dispatch(
+                &view,
+                &mut state,
+                el,
+                TextAction::SelectionChanged(reported),
+            )
+        });
+        assert!(matches!(result, MessageResult::Stale));
+        assert_eq!(selections.load(Ordering::SeqCst), 1);
+
+        // A genuine caret move is still reported, once.
+        let result = harness.edit_root_widget(|el| {
+            dispatch(&view, &mut state, el, TextAction::SelectionChanged(1..3))
+        });
+        assert!(matches!(result, MessageResult::Action(())));
+        assert_eq!(selections.load(Ordering::SeqCst), 2);
+        assert_eq!(state, Some(1..3));
     }
 }

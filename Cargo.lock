@@ -6282,6 +6282,7 @@ name = "xilem_masonry"
 version = "0.5.0"
 dependencies = [
  "masonry",
+ "masonry_testing",
  "smallvec",
  "tokio",
  "tracing",
