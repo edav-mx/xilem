@@ -89,6 +89,7 @@ pub fn button<
             _ => MessageResult::Nop,
         },
         disabled: false,
+        tooltip: None,
         phantom: PhantomData,
     }
     .check_impl_widget_view()
@@ -134,6 +135,7 @@ pub fn button_any_pointer<State: 'static, Action: 'static, V: WidgetView<State, 
         child,
         callback: move |state: &mut State, button| MessageResult::Action(callback(state, button)),
         disabled: false,
+        tooltip: None,
         phantom: PhantomData,
     }
 }
@@ -146,10 +148,17 @@ pub struct Button<State, Action, F, V> {
     child: V,
     callback: F,
     disabled: bool,
+    tooltip: Option<ArcStr>,
     phantom: PhantomData<fn(State) -> Action>,
 }
 
 impl<State, Action, F, V> Button<State, Action, F, V> {
+    /// Set the text shown in a tooltip when the button is hovered for long enough.
+    pub fn tooltip(mut self, text: impl Into<ArcStr>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
     /// Set the disabled state of the widget.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -179,7 +188,11 @@ where
         });
         (
             ctx.with_action_widget(|ctx| {
-                let mut pod = ctx.create_pod(widgets::Button::new(child.new_widget));
+                let mut button = widgets::Button::new(child.new_widget);
+                if let Some(text) = &self.tooltip {
+                    button = button.with_tooltip(text.clone());
+                }
+                let mut pod = ctx.create_pod(button);
                 pod.new_widget.options.disabled = self.disabled;
                 pod
             }),
@@ -197,6 +210,9 @@ where
     ) {
         if prev.disabled != self.disabled {
             element.ctx.set_disabled(self.disabled);
+        }
+        if prev.tooltip != self.tooltip {
+            widgets::Button::set_tooltip(&mut element, self.tooltip.clone());
         }
         ctx.with_id(BUTTON_CONTENT_VIEW_ID, |ctx| {
             View::<State, Action, _>::rebuild(
