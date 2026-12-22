@@ -36,7 +36,8 @@ ui-events-winit.workspace = true
 pollster = "0.4.0"
 accesskit_winit.workspace = true
 wgpu.workspace = true
-copypasta = "0.10.2"
+# `wayland` provides the smithay-clipboard backend used under Wayland; `x11` covers XWayland/X11 sessions.
+copypasta = { version = "0.10.2", default-features = false, features = ["x11", "wayland", "wayland-dlopen"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # We need Metal to interact with CoreAnimation during window resizing.

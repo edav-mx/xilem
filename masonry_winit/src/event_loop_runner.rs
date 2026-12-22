@@ -25,6 +25,16 @@ use winit::event::{
     DeviceEvent as WinitDeviceEvent, DeviceId, StartCause, WindowEvent as WinitWindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, OwnedDisplayHandle};
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "emscripten"
+    ))
+))]
+use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use winit::window::{Window as WindowHandle, WindowId as HandleId};
 
 use crate::app::{
@@ -33,6 +43,58 @@ use crate::app::{
 };
 use crate::vello_util::{DeviceHandle, RenderContext, RenderSurface};
 use crate::window::{NewWindow, Window, WindowId};
+
+/// Creates the platform clipboard provider.
+///
+/// On Linux under Wayland this attaches `smithay-clipboard` (through `copypasta`) to the event loop's own
+/// `wl_display`, so copies are visible to native Wayland clients. Everywhere else (X11, Windows, macOS) it uses
+/// the default `copypasta` backend. If no backend can be created, a no-op clipboard is returned and a warning is
+/// logged, so the application keeps running without clipboard support.
+#[cfg_attr(
+    all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios",
+            target_os = "emscripten"
+        ))
+    ),
+    expect(
+        unsafe_code,
+        reason = "smithay-clipboard must attach to the event loop's existing wl_display"
+    )
+)]
+fn create_clipboard(display: &OwnedDisplayHandle) -> Box<dyn ClipboardProvider> {
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "ios",
+            target_os = "emscripten"
+        ))
+    ))]
+    if let Ok(handle) = display.display_handle()
+        && let RawDisplayHandle::Wayland(wayland) = handle.as_raw()
+    {
+        // SAFETY: `wayland.display` is the `wl_display*` owned by the winit event loop that produced `display`.
+        // The event loop outlives `MasonryState`, which owns the returned clipboard, so the pointer stays valid
+        // for as long as the clipboard uses it.
+        let (_primary, clipboard) = unsafe {
+            copypasta::wayland_clipboard::create_clipboards_from_external(wayland.display.as_ptr())
+        };
+        return Box::new(clipboard);
+    }
+
+    match ClipboardContext::new() {
+        Ok(context) => Box::new(context),
+        Err(error) => {
+            tracing::warn!(%error, "Clipboard unavailable, copy and paste are disabled");
+            Box::new(NopClipboardContext)
+        }
+    }
+}
 
 type DynRenderer = Box<dyn TextureRenderer<TextureTarget = TextureViewTarget>>;
 
@@ -254,19 +316,10 @@ impl MasonryState {
         // TODO - Include TextureRender typename in trace.
         tracing::debug!("Selected Masonry Winit render backend");
 
+        let clipboard_cx = create_clipboard(&display);
         let render_cx = RenderContext::new(display);
 
         let (signal_sender, signal_receiver) = mpsc::channel::<(WindowId, RenderRootSignal)>();
-
-        let clipboard_cx =
-            ClipboardContext::new().map(|cx| -> Box<dyn ClipboardProvider> { Box::new(cx) });
-        let clipboard_cx = if cfg!(target_os = "linux") {
-            // If we're running on Linux, we might fail to get the clipboard context because
-            // we're using Wayland, so we fall back to NopClipboardContext to be safe.
-            clipboard_cx.unwrap_or_else(|_| Box::new(NopClipboardContext))
-        } else {
-            clipboard_cx.unwrap()
-        };
 
         let renderer_factory = |handle: DeviceHandle| -> DynRenderer {
             Box::new(Renderer::create(handle.adapter, handle.device, handle.queue).unwrap())
@@ -788,7 +841,9 @@ impl MasonryState {
                     handle.set_ime_cursor_area(position, size);
                 }
                 RenderRootSignal::ClipboardStore(text) => {
-                    self.clipboard_cx.set_contents(text).unwrap();
+                    if let Err(error) = self.clipboard_cx.set_contents(text) {
+                        tracing::warn!(?error, "Unable to write clipboard contents");
+                    }
                 }
                 RenderRootSignal::UnhandledTextEvent(text_event) => {
                     app_driver.on_root_text_event(
