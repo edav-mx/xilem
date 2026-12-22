@@ -1,6 +1,8 @@
 // Copyright 2024 the Xilem Authors
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ops::Range;
+
 use masonry::core::{ArcStr, NewWidget, PropertySet};
 use masonry::parley::style::FontWeight;
 use masonry::parley::{FontFamily, FontFamilyName, GenericFamily, StyleProperty};
@@ -17,6 +19,9 @@ use crate::{InsertNewline, Pod, TextAlign, ViewCtx, WidgetView as _};
 // the text_input will always be reset to the initial state. This will be very annoying for the user.
 
 type Callback<State, Action> = Box<dyn Fn(&mut State, String) -> Action + Send + Sync + 'static>;
+
+type SelectionCallback<State, Action> =
+    Box<dyn Fn(&mut State, Range<usize>) -> Action + Send + Sync + 'static>;
 
 /// A view which displays editable text.
 ///
@@ -87,6 +92,8 @@ where
         on_changed: Box::new(on_changed),
         on_enter: None,
         on_cancel: None,
+        on_selection: None,
+        selection: None,
         text_color: None,
         placeholder: ArcStr::default(),
         text_alignment: TextAlign::default(),
@@ -109,6 +116,8 @@ pub struct TextInput<State: 'static, Action> {
     on_changed: Callback<State, Action>,
     on_enter: Option<Callback<State, Action>>,
     on_cancel: Option<Callback<State, Action>>,
+    on_selection: Option<SelectionCallback<State, Action>>,
+    selection: Option<Range<usize>>,
     text_color: Option<Color>,
     placeholder: ArcStr,
     text_alignment: TextAlign,
@@ -213,6 +222,29 @@ impl<State: 'static, Action: 'static> TextInput<State, Action> {
         self
     }
 
+    /// Set a callback that will be run whenever the caret or selection changes.
+    ///
+    /// The range is in bytes of the text, in ascending order; a collapsed range
+    /// (`start == end`) is a bare caret. It is also reported after edits, so the stored
+    /// value follows the caret while the user types.
+    pub fn on_selection<F>(mut self, on_selection: F) -> Self
+    where
+        F: Fn(&mut State, Range<usize>) -> Action + Send + Sync + 'static,
+    {
+        self.on_selection = Some(Box::new(on_selection));
+        self
+    }
+
+    /// Request a caret position or selection (a byte range), e.g. one kept in app state.
+    ///
+    /// It is applied when it differs from the previous frame's request, or when the text
+    /// is replaced from outside (which would otherwise move the caret to the end). Pair
+    /// it with [`on_selection`](Self::on_selection) so the stored value follows the user.
+    pub fn selection(mut self, selection: Option<Range<usize>>) -> Self {
+        self.selection = selection;
+        self
+    }
+
     /// Set the disabled state of the widget.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -239,7 +271,8 @@ impl<State: 'static, Action: 'static> TextInput<State, Action> {
 impl<State: 'static, Action> ViewMarker for TextInput<State, Action> {}
 impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput<State, Action> {
     type Element = Pod<widgets::TextInput>;
-    type ViewState = ();
+    /// The last selection reported to `on_selection`, used to drop duplicate reports.
+    type ViewState = Option<Range<usize>>;
 
     fn build(&self, ctx: &mut ViewCtx, _: &mut State) -> (Self::Element, Self::ViewState) {
         // TODO: Maybe we want a shared TextArea View?
@@ -269,7 +302,7 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
 
         let mut pod = ctx.create_pod(text_input);
         pod.new_widget.options.disabled = self.disabled;
-        (pod, ())
+        (pod, None)
     }
 
     fn rebuild(
@@ -313,8 +346,21 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
         // without calling `set_text`.
 
         // This is probably not the right behaviour, but determining what is the right behaviour is hard
-        if text_area.widget.text() != &self.contents {
+        let text_replaced = text_area.widget.text() != &self.contents;
+        if text_replaced {
             widgets::TextArea::reset_text(&mut text_area, &self.contents);
+        }
+        if let Some(selection) = &self.selection
+            && (text_replaced || self.selection != prev.selection)
+            && *selection != text_area.widget.selection_range()
+        {
+            // Clamp to the text length; an end that is not a char boundary is ignored by Masonry.
+            let end = self.contents.len();
+            widgets::TextArea::select_byte_range(
+                &mut text_area,
+                selection.start.min(end),
+                selection.end.min(end),
+            );
         }
 
         if prev.text_size != self.text_size {
@@ -348,9 +394,9 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
 
     fn message(
         &self,
-        _: &mut Self::ViewState,
+        last_reported: &mut Self::ViewState,
         message: &mut MessageCtx,
-        _: Mut<'_, Self::Element>,
+        mut element: Mut<'_, Self::Element>,
         app_state: &mut State,
     ) -> MessageResult<Action> {
         debug_assert!(
@@ -360,7 +406,19 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
         match message.take_message::<TextAction>() {
             Some(action) => match *action {
                 TextAction::Changed(text) => {
-                    MessageResult::Action((self.on_changed)(app_state, text))
+                    let action = (self.on_changed)(app_state, text);
+                    if let Some(on_selection) = &self.on_selection {
+                        // An edit moves the caret too. Report it now, together with the text,
+                        // so the app logic reruns once per edit; Masonry's `SelectionChanged`
+                        // that follows is then a duplicate and gets dropped below.
+                        let selection = widgets::TextInput::text_mut(&mut element)
+                            .widget
+                            .selection_range();
+                        *last_reported = Some(selection.clone());
+                        // Both callbacks have mutated the app state; the last action wins.
+                        return MessageResult::Action(on_selection(app_state, selection));
+                    }
+                    MessageResult::Action(action)
                 }
                 TextAction::Entered(text) if self.on_enter.is_some() => {
                     MessageResult::Action((self.on_enter.as_ref().unwrap())(app_state, text))
@@ -376,11 +434,88 @@ impl<State: 'static, Action: 'static> View<State, Action, ViewCtx> for TextInput
                 }
 
                 TextAction::Cancelled => MessageResult::Stale,
+                TextAction::SelectionChanged(range) => match &self.on_selection {
+                    Some(_) if last_reported.as_ref() == Some(&range) => MessageResult::Stale,
+                    Some(on_selection) => {
+                        *last_reported = Some(range.clone());
+                        MessageResult::Action(on_selection(app_state, range))
+                    }
+                    None => MessageResult::Stale,
+                },
             },
             None => {
                 tracing::error!(?message, "Wrong message type in TextInput::message");
                 MessageResult::Stale
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use masonry::core::{NewWidget, WidgetMut};
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{TextAction, TextInput as TextInputWidget};
+    use masonry_testing::TestHarness;
+    use xilem_core::{DynMessage, Environment, MessageCtx, MessageResult, View};
+
+    use super::*;
+
+    fn dispatch(
+        view: &TextInput<(), ()>,
+        view_state: &mut Option<Range<usize>>,
+        element: WidgetMut<'_, TextInputWidget>,
+        action: TextAction,
+    ) -> MessageResult<()> {
+        let mut ctx = MessageCtx::new(Environment::new(), Vec::new(), DynMessage::new(action));
+        view.message(view_state, &mut ctx, element, &mut ())
+    }
+
+    /// An edit must report the text and the caret in a single `Action`, so the app logic
+    /// reruns once per keystroke; the `SelectionChanged` that follows is then a duplicate.
+    #[test]
+    fn edit_reports_selection_once() {
+        let selections = Arc::new(AtomicUsize::new(0));
+        let counter = selections.clone();
+        let view: TextInput<(), ()> =
+            text_input("hello".to_string(), |(), _| ()).on_selection(move |(), _| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            });
+
+        let root = NewWidget::new(TextInputWidget::new("hello"));
+        let mut harness = TestHarness::create(default_property_set(), root);
+        let mut state = None;
+
+        // Edit: one `Action` carrying both the text and the selection.
+        let result = harness.edit_root_widget(|el| {
+            dispatch(&view, &mut state, el, TextAction::Changed("hello".into()))
+        });
+        assert!(matches!(result, MessageResult::Action(())));
+        assert_eq!(selections.load(Ordering::SeqCst), 1);
+        assert!(state.is_some());
+
+        // The duplicate `SelectionChanged` from the same edit is dropped.
+        let reported = state.clone().unwrap();
+        let result = harness.edit_root_widget(|el| {
+            dispatch(
+                &view,
+                &mut state,
+                el,
+                TextAction::SelectionChanged(reported),
+            )
+        });
+        assert!(matches!(result, MessageResult::Stale));
+        assert_eq!(selections.load(Ordering::SeqCst), 1);
+
+        // A genuine caret move is still reported, once.
+        let result = harness.edit_root_widget(|el| {
+            dispatch(&view, &mut state, el, TextAction::SelectionChanged(1..3))
+        });
+        assert!(matches!(result, MessageResult::Action(())));
+        assert_eq!(selections.load(Ordering::SeqCst), 2);
+        assert_eq!(state, Some(1..3));
     }
 }

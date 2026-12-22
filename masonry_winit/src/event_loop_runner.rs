@@ -832,6 +832,18 @@ impl MasonryState {
                 RenderRootSignal::Minimize => {
                     handle.set_minimized(true);
                 }
+                RenderRootSignal::Unminimize => {
+                    handle.set_minimized(false);
+                    handle.focus_window();
+                }
+                RenderRootSignal::SetVisible(visible) => {
+                    handle.set_visible(visible);
+                    if visible {
+                        // `set_visible(true)` alone does not guarantee the window is raised
+                        // or focused (e.g. after being hidden while running in the background).
+                        handle.focus_window();
+                    }
+                }
                 RenderRootSignal::Exit => {
                     event_loop.exit();
                 }
