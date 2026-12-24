@@ -79,8 +79,8 @@ fn create_clipboard(display: &OwnedDisplayHandle) -> Box<dyn ClipboardProvider> 
         && let RawDisplayHandle::Wayland(wayland) = handle.as_raw()
     {
         // SAFETY: `wayland.display` is the `wl_display*` owned by the winit event loop that produced `display`.
-        // The event loop outlives `MasonryState`, which owns the returned clipboard, so the pointer stays valid
-        // for as long as the clipboard uses it.
+        // `run_app` drops the event loop, and with it the display, before `MasonryState` is dropped, so
+        // `MasonryState::handle_exiting` drops the clipboard while the display is still open.
         let (_primary, clipboard) = unsafe {
             copypasta::wayland_clipboard::create_clipboards_from_external(wayland.display.as_ptr())
         };
@@ -690,7 +690,11 @@ impl MasonryState {
     }
 
     /// Delegate method for [`ApplicationHandler::exiting()`].
-    pub fn handle_exiting(&mut self, _: &ActiveEventLoop) {}
+    pub fn handle_exiting(&mut self, _: &ActiveEventLoop) {
+        // The Wayland clipboard runs a thread on the event loop's display. Dropping it here joins that
+        // thread while the display is still open; dropping it later is a use-after-free.
+        self.clipboard_cx = Box::new(NopClipboardContext);
+    }
 
     /// Delegate method for [`ApplicationHandler::memory_warning()`].
     pub fn handle_memory_warning(&mut self, _: &ActiveEventLoop) {}
